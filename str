@@ -1,0 +1,400 @@
+import math
+import sys
+from dataclasses import dataclass
+
+import pygame
+
+
+# ============================================================
+# 기본 설정
+# ============================================================
+
+SCREEN_WIDTH = 1200
+SCREEN_HEIGHT = 800
+FPS = 60
+
+# 실제 좌표 1 m를 화면에서 몇 픽셀로 나타낼지 결정
+PIXELS_PER_METER = 80
+
+BACKGROUND = (245, 245, 245)
+GRID_COLOR = (220, 220, 220)
+AXIS_COLOR = (120, 120, 120)
+BODY_COLOR = (70, 130, 180)
+BODY_OUTLINE_COLOR = (30, 60, 90)
+WHEEL_COLOR = (35, 35, 35)
+HEADING_COLOR = (200, 60, 60)
+REFERENCE_COLOR = (30, 140, 70)
+TEXT_COLOR = (30, 30, 30)
+
+
+@dataclass
+class Car:
+    """
+    차량의 상태와 크기를 저장한다.
+
+    x, y:
+        뒤차축 중심의 세계 좌표(m)
+
+    heading:
+        차량이 향하는 각도(rad)
+        0 rad이면 화면 기준 오른쪽, pi/2 rad이면 위쪽
+
+    wheelbase:
+        앞차축과 뒤차축 사이의 거리
+
+    track_width:
+        왼쪽 바퀴와 오른쪽 바퀴 사이의 거리
+    """
+
+    x: float = -1.2
+    y: float = 0.0
+    heading: float = 0.0
+
+    wheelbase: float = 2.8
+    track_width: float = 1.6
+
+    body_width: float = 1.9
+    front_overhang: float = 0.8
+    rear_overhang: float = 0.7
+
+    wheel_length: float = 0.65
+    wheel_width: float = 0.22
+
+
+def world_to_screen(x: float, y: float) -> tuple[int, int]:
+    """
+    수학적 좌표를 Pygame 화면 좌표로 변환한다.
+
+    수학 좌표:
+        x는 오른쪽이 양수
+        y는 위쪽이 양수
+
+    화면 좌표:
+        x는 오른쪽이 양수
+        y는 아래쪽이 양수
+    """
+
+    screen_x = SCREEN_WIDTH / 2 + x * PIXELS_PER_METER
+    screen_y = SCREEN_HEIGHT / 2 - y * PIXELS_PER_METER
+
+    return round(screen_x), round(screen_y)
+
+
+def local_to_world(
+    car: Car,
+    local_x: float,
+    local_y: float,
+) -> tuple[float, float]:
+    """
+    차량 기준 좌표를 세계 좌표로 변환한다.
+
+    차량 기준 좌표:
+        local_x: 차량 앞쪽 방향
+        local_y: 차량 왼쪽 방향
+    """
+
+    cos_h = math.cos(car.heading)
+    sin_h = math.sin(car.heading)
+
+    world_x = car.x + local_x * cos_h - local_y * sin_h
+    world_y = car.y + local_x * sin_h + local_y * cos_h
+
+    return world_x, world_y
+
+
+def rectangle_corners(
+    center_x: float,
+    center_y: float,
+    length: float,
+    width: float,
+    angle: float,
+) -> list[tuple[int, int]]:
+    """
+    중심, 길이, 폭, 회전각이 주어진 직사각형의 네 꼭짓점을 계산한다.
+    차체와 바퀴를 그릴 때 공통으로 사용한다.
+    """
+
+    half_length = length / 2
+    half_width = width / 2
+
+    local_corners = [
+        (half_length, half_width),
+        (half_length, -half_width),
+        (-half_length, -half_width),
+        (-half_length, half_width),
+    ]
+
+    cos_a = math.cos(angle)
+    sin_a = math.sin(angle)
+
+    screen_corners = []
+
+    for local_x, local_y in local_corners:
+        world_x = center_x + local_x * cos_a - local_y * sin_a
+        world_y = center_y + local_x * sin_a + local_y * cos_a
+
+        screen_corners.append(world_to_screen(world_x, world_y))
+
+    return screen_corners
+
+
+def get_wheel_positions(car: Car) -> dict[str, tuple[float, float]]:
+    """
+    차량 기준점인 뒤차축 중심으로부터 네 바퀴의 세계 좌표를 계산한다.
+    """
+
+    half_track = car.track_width / 2
+
+    wheel_local_positions = {
+        "front_left": (car.wheelbase, half_track),
+        "front_right": (car.wheelbase, -half_track),
+        "rear_left": (0.0, half_track),
+        "rear_right": (0.0, -half_track),
+    }
+
+    return {
+        name: local_to_world(car, local_x, local_y)
+        for name, (local_x, local_y) in wheel_local_positions.items()
+    }
+
+
+def draw_grid(screen: pygame.Surface) -> None:
+    """좌표평면의 격자와 x축, y축을 그린다."""
+
+    origin_x, origin_y = world_to_screen(0, 0)
+    grid_spacing = PIXELS_PER_METER
+
+    for x in range(origin_x % grid_spacing, SCREEN_WIDTH, grid_spacing):
+        pygame.draw.line(
+            screen,
+            GRID_COLOR,
+            (x, 0),
+            (x, SCREEN_HEIGHT),
+            1,
+        )
+
+    for y in range(origin_y % grid_spacing, SCREEN_HEIGHT, grid_spacing):
+        pygame.draw.line(
+            screen,
+            GRID_COLOR,
+            (0, y),
+            (SCREEN_WIDTH, y),
+            1,
+        )
+
+    pygame.draw.line(
+        screen,
+        AXIS_COLOR,
+        (0, origin_y),
+        (SCREEN_WIDTH, origin_y),
+        2,
+    )
+
+    pygame.draw.line(
+        screen,
+        AXIS_COLOR,
+        (origin_x, 0),
+        (origin_x, SCREEN_HEIGHT),
+        2,
+    )
+
+
+def draw_car(screen: pygame.Surface, car: Car) -> None:
+    """차체, 바퀴, 기준점, 진행 방향을 그린다."""
+
+    # --------------------------------------------------------
+    # 차체
+    # --------------------------------------------------------
+
+    body_start_x = -car.rear_overhang
+    body_end_x = car.wheelbase + car.front_overhang
+
+    body_length = body_end_x - body_start_x
+    body_center_local_x = (body_start_x + body_end_x) / 2
+
+    body_center_x, body_center_y = local_to_world(
+        car,
+        body_center_local_x,
+        0,
+    )
+
+    body_points = rectangle_corners(
+        body_center_x,
+        body_center_y,
+        body_length,
+        car.body_width,
+        car.heading,
+    )
+
+    pygame.draw.polygon(screen, BODY_COLOR, body_points)
+    pygame.draw.polygon(screen, BODY_OUTLINE_COLOR, body_points, 3)
+
+    # --------------------------------------------------------
+    # 네 바퀴
+    # --------------------------------------------------------
+
+    wheel_positions = get_wheel_positions(car)
+
+    for wheel_x, wheel_y in wheel_positions.values():
+        wheel_points = rectangle_corners(
+            wheel_x,
+            wheel_y,
+            car.wheel_length,
+            car.wheel_width,
+            car.heading,
+        )
+
+        pygame.draw.polygon(screen, WHEEL_COLOR, wheel_points)
+
+    # --------------------------------------------------------
+    # 뒤차축 중심 표시
+    # --------------------------------------------------------
+
+    rear_axle_screen = world_to_screen(car.x, car.y)
+
+    pygame.draw.circle(
+        screen,
+        REFERENCE_COLOR,
+        rear_axle_screen,
+        7,
+    )
+
+    # 뒤차축 연결선
+    rear_left = world_to_screen(*wheel_positions["rear_left"])
+    rear_right = world_to_screen(*wheel_positions["rear_right"])
+
+    pygame.draw.line(
+        screen,
+        REFERENCE_COLOR,
+        rear_left,
+        rear_right,
+        2,
+    )
+
+    # --------------------------------------------------------
+    # 차량 진행 방향 표시
+    # --------------------------------------------------------
+
+    arrow_length = 1.4
+
+    heading_end_x = car.x + arrow_length * math.cos(car.heading)
+    heading_end_y = car.y + arrow_length * math.sin(car.heading)
+
+    pygame.draw.line(
+        screen,
+        HEADING_COLOR,
+        rear_axle_screen,
+        world_to_screen(heading_end_x, heading_end_y),
+        4,
+    )
+
+
+def update_car(car: Car, dt: float) -> None:
+    """
+    키보드 입력으로 차량 위치와 자세를 변경한다.
+
+    아직 실제 차량 운동 모델은 아니다.
+    사용자가 초기 위치와 방향을 정하기 위한 기능이다.
+    """
+
+    keys = pygame.key.get_pressed()
+
+    move_speed = 2.0       # m/s
+    rotation_speed = 1.4   # rad/s
+
+    if keys[pygame.K_w]:
+        car.x += move_speed * math.cos(car.heading) * dt
+        car.y += move_speed * math.sin(car.heading) * dt
+
+    if keys[pygame.K_s]:
+        car.x -= move_speed * math.cos(car.heading) * dt
+        car.y -= move_speed * math.sin(car.heading) * dt
+
+    if keys[pygame.K_a]:
+        car.heading += rotation_speed * dt
+
+    if keys[pygame.K_d]:
+        car.heading -= rotation_speed * dt
+
+
+def draw_information(
+    screen: pygame.Surface,
+    font: pygame.font.Font,
+    car: Car,
+) -> None:
+    """차량 상태와 조작 방법을 화면에 표시한다."""
+
+    heading_deg = math.degrees(car.heading) % 360
+
+    lines = [
+        "Step 1: 차체와 네 바퀴의 좌표 표현",
+        "W / S : 전진 / 후진",
+        "A / D : 차량 자세 회전",
+        "R     : 초기화",
+        "",
+        f"뒤차축 중심: ({car.x:.2f}, {car.y:.2f}) m",
+        f"차량 방향: {heading_deg:.1f} deg",
+        f"휠베이스: {car.wheelbase:.2f} m",
+        f"윤거: {car.track_width:.2f} m",
+    ]
+
+    y = 20
+
+    for line in lines:
+        text_surface = font.render(line, True, TEXT_COLOR)
+        screen.blit(text_surface, (20, y))
+        y += 25
+
+
+def main() -> None:
+    pygame.init()
+
+    screen = pygame.display.set_mode(
+        (SCREEN_WIDTH, SCREEN_HEIGHT)
+    )
+
+    pygame.display.set_caption(
+        "Steering Geometry Simulator - Step 1"
+    )
+
+    clock = pygame.time.Clock()
+    font = pygame.font.Font(None, 26)
+
+    car = Car()
+    initial_car = Car()
+
+    running = True
+
+    while running:
+        dt = clock.tick(FPS) / 1000.0
+
+        for event in pygame.event.get():
+            if event.type == pygame.QUIT:
+                running = False
+
+            if event.type == pygame.KEYDOWN:
+                if event.key == pygame.K_ESCAPE:
+                    running = False
+
+                if event.key == pygame.K_r:
+                    car = Car(
+                        x=initial_car.x,
+                        y=initial_car.y,
+                        heading=initial_car.heading,
+                    )
+
+        update_car(car, dt)
+
+        screen.fill(BACKGROUND)
+        draw_grid(screen)
+        draw_car(screen, car)
+        draw_information(screen, font, car)
+
+        pygame.display.flip()
+
+    pygame.quit()
+    sys.exit()
+
+
+if __name__ == "__main__":
+    main()  
