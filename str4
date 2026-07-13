@@ -1,0 +1,607 @@
+import math
+import sys
+from collections import deque
+from dataclasses import dataclass
+
+import pygame
+
+
+# ============================================================
+# Basic settings
+# ============================================================
+
+SCREEN_WIDTH = 1280
+SCREEN_HEIGHT = 820
+FPS = 60
+PIXELS_PER_METER = 70
+
+BACKGROUND = (246, 246, 246)
+GRID_COLOR = (224, 224, 224)
+AXIS_COLOR = (130, 130, 130)
+TEXT_COLOR = (30, 30, 30)
+WHEEL_COLOR = (28, 28, 28)
+BODY_COLOR = (77, 132, 190)
+BODY_OUTLINE = (35, 75, 125)
+HEADING_COLOR = (210, 65, 65)
+ICR_COLOR = (190, 55, 145)
+GUIDE_COLOR = (150, 150, 150)
+FWS_COLOR = (55, 105, 175)
+FOUR_WS_COLOR = (45, 145, 85)
+BUTTON_INACTIVE = (225, 225, 225)
+BUTTON_ACTIVE = (170, 210, 245)
+BUTTON_BORDER = (80, 80, 80)
+
+MAX_STEER_DEG = 35.0
+STEER_RATE_DEG = 45.0
+MOVE_SPEED = 2.0
+REAR_STEER_RATIO = 0.60  # 4WS rear axle turns opposite to the front axle
+
+
+@dataclass
+class Car:
+    # Rear-axle centre in world coordinates
+    x: float = -1.5
+    y: float = 0.0
+    heading: float = 0.0
+
+    wheelbase: float = 2.8
+    track_width: float = 1.6
+    body_width: float = 1.9
+    front_overhang: float = 0.8
+    rear_overhang: float = 0.7
+    wheel_length: float = 0.65
+    wheel_width: float = 0.22
+
+
+INITIAL_CAR = Car()
+
+
+@dataclass
+class Button:
+    rect: pygame.Rect
+    label: str
+    mode: str
+
+
+FWS_BUTTON = Button(pygame.Rect(20, 20, 165, 44), "Front steering", "front")
+FOUR_WS_BUTTON = Button(pygame.Rect(195, 20, 195, 44), "Four-wheel steering", "four")
+
+
+def clone_initial_car() -> Car:
+    return Car(
+        x=INITIAL_CAR.x,
+        y=INITIAL_CAR.y,
+        heading=INITIAL_CAR.heading,
+        wheelbase=INITIAL_CAR.wheelbase,
+        track_width=INITIAL_CAR.track_width,
+        body_width=INITIAL_CAR.body_width,
+        front_overhang=INITIAL_CAR.front_overhang,
+        rear_overhang=INITIAL_CAR.rear_overhang,
+        wheel_length=INITIAL_CAR.wheel_length,
+        wheel_width=INITIAL_CAR.wheel_width,
+    )
+
+
+def world_to_screen(x: float, y: float) -> tuple[int, int]:
+    return (
+        round(SCREEN_WIDTH / 2 + x * PIXELS_PER_METER),
+        round(SCREEN_HEIGHT / 2 - y * PIXELS_PER_METER),
+    )
+
+
+def local_to_world(car: Car, local_x: float, local_y: float) -> tuple[float, float]:
+    cos_h = math.cos(car.heading)
+    sin_h = math.sin(car.heading)
+    return (
+        car.x + local_x * cos_h - local_y * sin_h,
+        car.y + local_x * sin_h + local_y * cos_h,
+    )
+
+
+def wrap_pi(angle: float) -> float:
+    return (angle + math.pi) % (2.0 * math.pi) - math.pi
+
+
+def wrap_half_pi(angle: float) -> float:
+    angle = wrap_pi(angle)
+    if angle > math.pi / 2:
+        angle -= math.pi
+    elif angle < -math.pi / 2:
+        angle += math.pi
+    return angle
+
+
+def rectangle_corners(
+    center_x: float,
+    center_y: float,
+    length: float,
+    width: float,
+    angle: float,
+) -> list[tuple[int, int]]:
+    half_length = length / 2
+    half_width = width / 2
+    local_corners = [
+        (half_length, half_width),
+        (half_length, -half_width),
+        (-half_length, -half_width),
+        (-half_length, half_width),
+    ]
+
+    cos_a = math.cos(angle)
+    sin_a = math.sin(angle)
+    result = []
+
+    for local_x, local_y in local_corners:
+        world_x = center_x + local_x * cos_a - local_y * sin_a
+        world_y = center_y + local_x * sin_a + local_y * cos_a
+        result.append(world_to_screen(world_x, world_y))
+
+    return result
+
+
+def axle_steering_angles(mode: str, steering_command: float) -> tuple[float, float]:
+    """
+    Return mean front- and rear-axle steering angles.
+
+    Front steering:
+        delta_r = 0
+
+    Four-wheel steering (counter-phase):
+        delta_r = -ratio * delta_f
+    """
+    delta_f = steering_command
+    delta_r = 0.0 if mode == "front" else -REAR_STEER_RATIO * delta_f
+    return delta_f, delta_r
+
+
+def calculate_icr_local(
+    car: Car,
+    delta_f: float,
+    delta_r: float,
+) -> tuple[float, float] | None:
+    """
+    Calculate the instantaneous centre of rotation in vehicle-local coordinates.
+
+    The rear-axle centre is (0, 0), vehicle forward is +x, left is +y.
+
+    For a two-axle bicycle model:
+        D = tan(delta_f) - tan(delta_r)
+        ICR_x = -L tan(delta_r) / D
+        ICR_y =  L / D
+
+    If D is approximately zero, the motion is straight or crab-like and the
+    finite ICR does not exist.
+    """
+    difference = math.tan(delta_f) - math.tan(delta_r)
+    if abs(difference) < 1e-8:
+        return None
+
+    return (
+        -car.wheelbase * math.tan(delta_r) / difference,
+        car.wheelbase / difference,
+    )
+
+
+def icr_local_to_world(car: Car, icr_local: tuple[float, float] | None):
+    if icr_local is None:
+        return None
+    return local_to_world(car, icr_local[0], icr_local[1])
+
+
+def wheel_local_positions(car: Car) -> dict[str, tuple[float, float]]:
+    half_track = car.track_width / 2
+    return {
+        "front_left": (car.wheelbase, half_track),
+        "front_right": (car.wheelbase, -half_track),
+        "rear_left": (0.0, half_track),
+        "rear_right": (0.0, -half_track),
+    }
+
+
+def calculate_wheel_data(
+    car: Car,
+    delta_f: float,
+    delta_r: float,
+) -> tuple[dict[str, dict], tuple[float, float] | None]:
+    """
+    Derive each physical wheel angle from the axle steering commands.
+
+    The steering commands first define the ICR. Every wheel is then aligned
+    with the tangent to its own circular path around that ICR. Therefore the
+    inner and outer wheel angles are not forced to be equal.
+    """
+    icr_local = calculate_icr_local(car, delta_f, delta_r)
+    positions = wheel_local_positions(car)
+    data: dict[str, dict] = {}
+
+    for name, (local_x, local_y) in positions.items():
+        world_position = local_to_world(car, local_x, local_y)
+
+        if icr_local is None:
+            # Straight / crab motion. Both axles are parallel only when
+            # delta_f == delta_r; for this project the zero-steer case is used.
+            mean_angle = delta_f if name.startswith("front") else delta_r
+            steering_angle = mean_angle
+        else:
+            radius_x = local_x - icr_local[0]
+            radius_y = local_y - icr_local[1]
+
+            # A tangent to radius (rx, ry) is (-ry, rx). Treat the wheel as an
+            # undirected line, so reduce the angle to [-90 deg, 90 deg].
+            tangent_angle_local = math.atan2(radius_x, -radius_y)
+            steering_angle = wrap_half_pi(tangent_angle_local)
+
+        data[name] = {
+            "position": world_position,
+            "steering_angle": steering_angle,
+            "wheel_angle": car.heading + steering_angle,
+        }
+
+    return data, icr_local
+
+
+def update_steering(
+    steering_command: float,
+    dt: float,
+) -> float:
+    keys = pygame.key.get_pressed()
+    steer_rate = math.radians(STEER_RATE_DEG)
+    max_steer = math.radians(MAX_STEER_DEG)
+
+    if keys[pygame.K_a]:
+        steering_command += steer_rate * dt
+    if keys[pygame.K_d]:
+        steering_command -= steer_rate * dt
+    if keys[pygame.K_SPACE]:
+        steering_command = 0.0
+
+    return max(-max_steer, min(max_steer, steering_command))
+
+
+def move_car_from_wheel_angles(
+    car: Car,
+    delta_f: float,
+    delta_r: float,
+    signed_speed: float,
+    dt: float,
+) -> bool:
+    """
+    Move the vehicle from the wheel angles, not from a user-selected centre.
+
+    1. Front/rear axle angles determine the ICR.
+    2. The ICR determines angular velocity and the rigid-body motion.
+    3. Individual wheel angles are derived from the same ICR.
+    """
+    if abs(signed_speed) < 1e-9:
+        return False
+
+    difference = math.tan(delta_f) - math.tan(delta_r)
+
+    # Straight or crab-like motion
+    if abs(difference) < 1e-8:
+        travel_angle = car.heading + delta_r
+        car.x += signed_speed * math.cos(travel_angle) * dt
+        car.y += signed_speed * math.sin(travel_angle) * dt
+        return True
+
+    icr_local = calculate_icr_local(car, delta_f, delta_r)
+    if icr_local is None:
+        return False
+
+    center_world = local_to_world(car, icr_local[0], icr_local[1])
+
+    # Rear-axle rolling speed is along its wheel direction.
+    angular_velocity = (
+        signed_speed
+        * math.cos(delta_r)
+        / car.wheelbase
+        * difference
+    )
+    delta_heading = angular_velocity * dt
+
+    radius_x = car.x - center_world[0]
+    radius_y = car.y - center_world[1]
+
+    cos_a = math.cos(delta_heading)
+    sin_a = math.sin(delta_heading)
+
+    rotated_x = radius_x * cos_a - radius_y * sin_a
+    rotated_y = radius_x * sin_a + radius_y * cos_a
+
+    car.x = center_world[0] + rotated_x
+    car.y = center_world[1] + rotated_y
+    car.heading = wrap_pi(car.heading + delta_heading)
+    return True
+
+
+def draw_grid(screen: pygame.Surface) -> None:
+    origin_x, origin_y = world_to_screen(0, 0)
+    spacing = PIXELS_PER_METER
+
+    for x in range(origin_x % spacing, SCREEN_WIDTH, spacing):
+        pygame.draw.line(screen, GRID_COLOR, (x, 0), (x, SCREEN_HEIGHT), 1)
+    for y in range(origin_y % spacing, SCREEN_HEIGHT, spacing):
+        pygame.draw.line(screen, GRID_COLOR, (0, y), (SCREEN_WIDTH, y), 1)
+
+    pygame.draw.line(screen, AXIS_COLOR, (0, origin_y), (SCREEN_WIDTH, origin_y), 2)
+    pygame.draw.line(screen, AXIS_COLOR, (origin_x, 0), (origin_x, SCREEN_HEIGHT), 2)
+
+
+def draw_button(
+    screen: pygame.Surface,
+    font: pygame.font.Font,
+    button: Button,
+    active_mode: str,
+) -> None:
+    fill = BUTTON_ACTIVE if button.mode == active_mode else BUTTON_INACTIVE
+    pygame.draw.rect(screen, fill, button.rect, border_radius=7)
+    pygame.draw.rect(screen, BUTTON_BORDER, button.rect, 2, border_radius=7)
+    text = font.render(button.label, True, TEXT_COLOR)
+    screen.blit(
+        text,
+        (
+            button.rect.centerx - text.get_width() // 2,
+            button.rect.centery - text.get_height() // 2,
+        ),
+    )
+
+
+def draw_trail(
+    screen: pygame.Surface,
+    trail: deque[tuple[float, float]],
+    color: tuple[int, int, int],
+) -> None:
+    if len(trail) >= 2:
+        pygame.draw.lines(
+            screen,
+            color,
+            False,
+            [world_to_screen(x, y) for x, y in trail],
+            3,
+        )
+
+
+def draw_icr(
+    screen: pygame.Surface,
+    car: Car,
+    icr_local: tuple[float, float] | None,
+    wheel_data: dict[str, dict],
+) -> None:
+    if icr_local is None:
+        return
+
+    center_world = local_to_world(car, icr_local[0], icr_local[1])
+    center_screen = world_to_screen(*center_world)
+
+    for item in wheel_data.values():
+        wheel_screen = world_to_screen(*item["position"])
+        pygame.draw.line(screen, GUIDE_COLOR, center_screen, wheel_screen, 1)
+
+    pygame.draw.circle(screen, ICR_COLOR, center_screen, 9, 3)
+    pygame.draw.line(
+        screen,
+        ICR_COLOR,
+        (center_screen[0] - 13, center_screen[1]),
+        (center_screen[0] + 13, center_screen[1]),
+        2,
+    )
+    pygame.draw.line(
+        screen,
+        ICR_COLOR,
+        (center_screen[0], center_screen[1] - 13),
+        (center_screen[0], center_screen[1] + 13),
+        2,
+    )
+
+
+def draw_car(screen: pygame.Surface, car: Car, wheel_data: dict[str, dict]) -> None:
+    body_start = -car.rear_overhang
+    body_end = car.wheelbase + car.front_overhang
+    body_length = body_end - body_start
+    body_center_local_x = (body_start + body_end) / 2
+    body_center = local_to_world(car, body_center_local_x, 0.0)
+
+    body_points = rectangle_corners(
+        body_center[0],
+        body_center[1],
+        body_length,
+        car.body_width,
+        car.heading,
+    )
+    pygame.draw.polygon(screen, BODY_COLOR, body_points)
+    pygame.draw.polygon(screen, BODY_OUTLINE, body_points, 3)
+
+    for item in wheel_data.values():
+        wheel_x, wheel_y = item["position"]
+        wheel_points = rectangle_corners(
+            wheel_x,
+            wheel_y,
+            car.wheel_length,
+            car.wheel_width,
+            item["wheel_angle"],
+        )
+        pygame.draw.polygon(screen, WHEEL_COLOR, wheel_points)
+
+    rear_center = world_to_screen(car.x, car.y)
+    pygame.draw.circle(screen, BODY_OUTLINE, rear_center, 6)
+
+    heading_end = world_to_screen(
+        car.x + 1.25 * math.cos(car.heading),
+        car.y + 1.25 * math.sin(car.heading),
+    )
+    pygame.draw.line(screen, HEADING_COLOR, rear_center, heading_end, 3)
+
+
+def get_font(size: int) -> pygame.font.Font:
+    for name in ["malgungothic", "malgun gothic", "arial"]:
+        path = pygame.font.match_font(name)
+        if path:
+            return pygame.font.Font(path, size)
+    return pygame.font.Font(None, size)
+
+
+def wheel_angle_deg(wheel_data: dict[str, dict], name: str) -> float:
+    return math.degrees(wheel_data[name]["steering_angle"])
+
+
+def draw_information(
+    screen: pygame.Surface,
+    font: pygame.font.Font,
+    small_font: pygame.font.Font,
+    mode: str,
+    steering_command: float,
+    delta_f: float,
+    delta_r: float,
+    wheel_data: dict[str, dict],
+    icr_local: tuple[float, float] | None,
+) -> None:
+    panel = pygame.Surface((420, 360), pygame.SRCALPHA)
+    panel.fill((255, 255, 255, 225))
+    screen.blit(panel, (10, 78))
+
+    mode_text = "Front steering" if mode == "front" else "Four-wheel steering"
+    lines = [
+        f"Mode: {mode_text}",
+        "A / D: change steering angle",
+        "W / S: forward / reverse",
+        "Space: centre the steering",
+        "R: reset vehicle (trails remain)",
+        "T: clear both trails",
+        "1 / 2 or buttons: change mode",
+        "",
+        f"Steering command: {math.degrees(steering_command):.1f} deg",
+        f"Front axle mean angle: {math.degrees(delta_f):.1f} deg",
+        f"Rear axle mean angle: {math.degrees(delta_r):.1f} deg",
+    ]
+
+    if icr_local is None:
+        lines.append("ICR: at infinity (straight motion)")
+    else:
+        lines.append(f"ICR local: ({icr_local[0]:.2f}, {icr_local[1]:.2f}) m")
+
+    lines.extend(
+        [
+            "",
+            f"FL: {wheel_angle_deg(wheel_data, 'front_left'):.1f} deg",
+            f"FR: {wheel_angle_deg(wheel_data, 'front_right'):.1f} deg",
+            f"RL: {wheel_angle_deg(wheel_data, 'rear_left'):.1f} deg",
+            f"RR: {wheel_angle_deg(wheel_data, 'rear_right'):.1f} deg",
+        ]
+    )
+
+    y = 92
+    for index, line in enumerate(lines):
+        used_font = font if index == 0 else small_font
+        text = used_font.render(line, True, TEXT_COLOR)
+        screen.blit(text, (24, y))
+        y += 23
+
+
+# ============================================================
+# Main loop
+# ============================================================
+
+
+def main() -> None:
+    pygame.init()
+    screen = pygame.display.set_mode((SCREEN_WIDTH, SCREEN_HEIGHT))
+    pygame.display.set_caption("Steering Geometry Simulator - Wheel-driven motion")
+
+    clock = pygame.time.Clock()
+    font = get_font(19)
+    small_font = get_font(16)
+    button_font = get_font(17)
+
+    car = clone_initial_car()
+    mode = "front"
+    steering_command = 0.0
+
+    trail_front: deque[tuple[float, float]] = deque(maxlen=8000)
+    trail_four: deque[tuple[float, float]] = deque(maxlen=8000)
+    trail_front.append((car.x, car.y))
+
+    running = True
+    while running:
+        dt = clock.tick(FPS) / 1000.0
+
+        for event in pygame.event.get():
+            if event.type == pygame.QUIT:
+                running = False
+
+            elif event.type == pygame.KEYDOWN:
+                if event.key == pygame.K_ESCAPE:
+                    running = False
+                elif event.key == pygame.K_1:
+                    mode = "front"
+                elif event.key == pygame.K_2:
+                    mode = "four"
+                elif event.key == pygame.K_r:
+                    car = clone_initial_car()
+                    steering_command = 0.0
+                    active_trail = trail_front if mode == "front" else trail_four
+                    active_trail.append((car.x, car.y))
+                elif event.key == pygame.K_t:
+                    trail_front.clear()
+                    trail_four.clear()
+                    active_trail = trail_front if mode == "front" else trail_four
+                    active_trail.append((car.x, car.y))
+
+            elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
+                if FWS_BUTTON.rect.collidepoint(event.pos):
+                    mode = "front"
+                elif FOUR_WS_BUTTON.rect.collidepoint(event.pos):
+                    mode = "four"
+
+        steering_command = update_steering(steering_command, dt)
+        delta_f, delta_r = axle_steering_angles(mode, steering_command)
+
+        keys = pygame.key.get_pressed()
+        signed_speed = 0.0
+        if keys[pygame.K_w]:
+            signed_speed += MOVE_SPEED
+        if keys[pygame.K_s]:
+            signed_speed -= MOVE_SPEED
+
+        moved = move_car_from_wheel_angles(
+            car,
+            delta_f,
+            delta_r,
+            signed_speed,
+            dt,
+        )
+
+        wheel_data, icr_local = calculate_wheel_data(car, delta_f, delta_r)
+
+        if moved:
+            active_trail = trail_front if mode == "front" else trail_four
+            active_trail.append((car.x, car.y))
+
+        screen.fill(BACKGROUND)
+        draw_grid(screen)
+        draw_trail(screen, trail_front, FWS_COLOR)
+        draw_trail(screen, trail_four, FOUR_WS_COLOR)
+        draw_icr(screen, car, icr_local, wheel_data)
+        draw_car(screen, car, wheel_data)
+
+        draw_button(screen, button_font, FWS_BUTTON, mode)
+        draw_button(screen, button_font, FOUR_WS_BUTTON, mode)
+        draw_information(
+            screen,
+            font,
+            small_font,
+            mode,
+            steering_command,
+            delta_f,
+            delta_r,
+            wheel_data,
+            icr_local,
+        )
+
+        pygame.display.flip()
+
+    pygame.quit()
+    sys.exit()
+
+
+if __name__ == "__main__":
+    main()
